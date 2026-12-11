@@ -100,6 +100,20 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
 .user-btn.approve:hover{background:rgba(34,197,94,.25);}
 .user-btn.revoke{background:rgba(239,68,68,.1);color:var(--red);border:1px solid rgba(239,68,68,.2);}
 .user-btn.revoke:hover{background:rgba(239,68,68,.2);}
+.user-btn.access{background:rgba(245,166,35,.12);color:var(--accent2);border:1px solid rgba(245,166,35,.3);}
+.user-btn.access:hover{background:rgba(245,166,35,.22);}
+/* ── Link de acceso (recuperar contraseña por WhatsApp) ── */
+.acc-bg{display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:600;align-items:center;justify-content:center;padding:16px;}
+.acc-bg.open{display:flex;}
+.acc-modal{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px;width:100%;max-width:420px;}
+.acc-modal h3{font-family:'Syne',sans-serif;font-size:16px;margin-bottom:4px;}
+.acc-sub{font-size:12px;color:var(--muted);margin-bottom:12px;}
+.acc-msg{width:100%;min-height:150px;background:var(--surface);border:1px solid var(--border);border-radius:10px;color:var(--text);font-family:inherit;font-size:12px;padding:10px;resize:vertical;}
+.acc-note{font-size:11px;color:var(--accent2);margin:8px 0 12px;}
+.acc-actions{display:flex;flex-direction:column;gap:8px;}
+.acc-btn{padding:11px;border-radius:9px;border:none;font-weight:700;font-size:13px;cursor:pointer;font-family:inherit;}
+.acc-btn.wa{background:#25d366;color:#06240f;}
+.acc-btn.sec{background:var(--surface);color:var(--text);border:1px solid var(--border);}
 .user-badge-status{font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;}
 .user-badge-status.pending{background:rgba(245,166,35,.15);color:var(--accent2);}
 .user-badge-status.approved{background:rgba(34,197,94,.12);color:var(--green);}
@@ -457,7 +471,23 @@ body{background:var(--bg);color:var(--text);font-family:'DM Sans',sans-serif;min
           <span id="approvedCount" style="font-size:12px;color:var(--green);font-weight:700;"></span>
         </div>
         <div class="section-body">
+          <input class="search-products" id="userSearch" placeholder="🔍 Buscar cliente por nombre o email..." oninput="filterApprovedUsers()">
           <div class="user-list" id="approvedList"><div class="loading">Cargando...</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Link de acceso: el cliente no puede recuperar su contraseña → se le manda el link por WhatsApp -->
+    <div class="acc-bg" id="accModal" onclick="if(event.target===this)closeAccessModal()">
+      <div class="acc-modal">
+        <h3>🔑 Link de acceso</h3>
+        <div class="acc-sub" id="accSub"></div>
+        <textarea class="acc-msg" id="accMsg"></textarea>
+        <div class="acc-note" id="accNote"></div>
+        <div class="acc-actions">
+          <button class="acc-btn wa" id="accWa" onclick="sendAccessWhatsApp()">📲 Enviar por WhatsApp</button>
+          <button class="acc-btn sec" onclick="copyAccessMsg()">📋 Copiar mensaje</button>
+          <button class="acc-btn sec" onclick="closeAccessModal()">Cerrar</button>
         </div>
       </div>
     </div>
@@ -1384,8 +1414,78 @@ async function loadUsers(){
     <div class="stat-card"><div class="stat-value" style="color:var(--green);display:flex;align-items:center;gap:6px;"><span class="online-dot"></span><span id="onlineStatValue">${onlineUsers.length}</span></div><div class="stat-label">En línea ahora</div></div>
   `;
 
+  _approvedUsers=approved; _lastOrderMap=lastOrder;
   renderUserList('pendingList', pending, lastOrder, true);
   renderUserList('approvedList', approved, lastOrder, false);
+  // Emails y WhatsApp: profiles no tiene el email, viene de la edge function (solo admins)
+  loadAuthUsers().then(ok=>{ if(!ok) return;
+    renderUserList('pendingList', pending, lastOrder, true);
+    filterApprovedUsers();
+  });
+}
+
+// ── Acceso de clientes (edge function admin-user-access) ──
+let _authUsers={}, _approvedUsers=[], _lastOrderMap={}, _accData=null;
+async function adminFn(payload){
+  const token=localStorage.getItem('admin_token');
+  const res=await fetch(`${SUPABASE_URL}/functions/v1/admin-user-access`,{
+    method:'POST',
+    headers:{'apikey':SUPABASE_ANON,'Authorization':`Bearer ${token}`,'Content-Type':'application/json'},
+    body:JSON.stringify(payload)
+  });
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok) throw new Error(data.error||data.message||`Error ${res.status}`);
+  return data;
+}
+async function loadAuthUsers(){
+  try{
+    const {users}=await adminFn({action:'list'});
+    _authUsers={}; (users||[]).forEach(u=>{ _authUsers[u.id]=u; });
+    return true;
+  }catch(e){ console.warn('admin-user-access list',e); return false; }
+}
+function filterApprovedUsers(){
+  const q=(document.getElementById('userSearch')?.value||'').trim().toLowerCase();
+  const list=!q?_approvedUsers:_approvedUsers.filter(u=>
+    (u.nombre||'').toLowerCase().includes(q) || (_authUsers[u.id]?.email||'').toLowerCase().includes(q));
+  if(q && !list.length){ document.getElementById('approvedList').innerHTML='<div class="empty">Ningún usuario coincide</div>'; return; }
+  renderUserList('approvedList', list, _lastOrderMap, false);
+}
+async function sendAccessLink(userId, btn){
+  const u=allUsersData.find(x=>x.id===userId)||{};
+  const name=u.nombre||_authUsers[userId]?.email||'este cliente';
+  if(!confirm(`¿Generar un link para que ${name} elija una contraseña nueva?\n\nNo se manda ningún mail: lo enviás vos por WhatsApp. Anula los links que haya pedido antes y vale 1 hora.`)) return;
+  const old=btn?btn.textContent:''; if(btn){ btn.disabled=true; btn.textContent='...'; }
+  try{
+    const r=await adminFn({action:'recovery_link', user_id:userId});
+    const hasta=new Date(r.expires_at).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',hour12:false});
+    _accData={url:r.url, whatsapp:_authUsers[userId]?.whatsapp||null};
+    document.getElementById('accSub').textContent=`${u.nombre||''} · ${r.email}`;
+    document.getElementById('accMsg').value=
+      `Hola${u.nombre?' '+u.nombre:''}! 👋 Te paso el link para crear una contraseña nueva en el catálogo HITPAW:\n\n${r.url}\n\n`+
+      `Abrilo, escribí tu contraseña nueva dos veces y tocá "Guardar". Después ingresás con tu email (${r.email}) y esa contraseña.\n`+
+      `El link vale 1 hora (hasta las ${hasta}) y sirve una sola vez.`;
+    document.getElementById('accNote').textContent=_accData.whatsapp
+      ? `Se abre el chat con +${_accData.whatsapp}. Vale hasta las ${hasta}.`
+      : `No tenemos su WhatsApp cargado: al enviar elegís el contacto en WhatsApp. Vale hasta las ${hasta}.`;
+    document.getElementById('accModal').classList.add('open');
+  }catch(e){
+    showToast('❌ '+e.message,4000);
+  }finally{ if(btn){ btn.disabled=false; btn.textContent=old; } }
+}
+function sendAccessWhatsApp(){
+  const text=encodeURIComponent(document.getElementById('accMsg').value);
+  const to=_accData?.whatsapp?`https://wa.me/${_accData.whatsapp}?text=${text}`:`https://wa.me/?text=${text}`;
+  window.open(to,'_blank');
+}
+async function copyAccessMsg(){
+  const t=document.getElementById('accMsg');
+  try{ await navigator.clipboard.writeText(t.value); }catch(e){ t.select(); document.execCommand('copy'); }
+  showToast('📋 Mensaje copiado');
+}
+function closeAccessModal(){
+  document.getElementById('accModal').classList.remove('open');
+  _accData=null;
 }
 
 async function loadOnlineUsers(){
@@ -1436,16 +1536,19 @@ function renderUserList(containerId, users, lastOrder, isPending){
     const last=lastOrder[u.id]?`Último pedido: ${fmtDate(lastOrder[u.id])}`:`Sin pedidos`;
     const badge=u.is_admin?'admin':u.approved?'approved':'pending';
     const badgeText=u.is_admin?'⚙️ Admin':u.approved?'✅ Aprobado':'⏳ Pendiente';
+    const au=_authUsers[u.id];
+    const ingreso=au?` · Último ingreso: ${au.last_sign_in_at?fmtDate(au.last_sign_in_at):'nunca'}`:'';
     return `<div class="user-row">
       <div class="user-avatar">${esc(initial)}</div>
       <div class="user-info">
         <div class="user-name">${esc(u.nombre||'Sin nombre')}</div>
-        <div class="user-email">${u.id}</div>
-        <div class="user-meta">${last} · Registro: ${fmtDate(u.created_at)}</div>
+        <div class="user-email">${esc(au?.email||u.id)}</div>
+        <div class="user-meta">${last} · Registro: ${fmtDate(u.created_at)}${ingreso}</div>
       </div>
       <span class="user-badge-status ${badge}">${badgeText}</span>
       <div class="user-actions">
         ${!u.is_admin && isPending?`<button class="user-btn approve" onclick="approveUser('${u.id}',true)">✓ Aprobar</button>`:''}
+        ${!u.is_admin && u.approved?`<button class="user-btn access" onclick="sendAccessLink('${u.id}',this)" title="Link para que elija una contraseña nueva, por WhatsApp">🔑 Link de acceso</button>`:''}
         ${!u.is_admin && u.approved?`<button class="user-btn revoke" onclick="approveUser('${u.id}',false)">✗ Revocar</button>`:''}
       </div>
     </div>`;
