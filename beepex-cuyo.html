@@ -5293,7 +5293,7 @@
           <input class="auth-input" id="forgotEmail" type="email" placeholder="📧 Tu email registrado"
             onkeydown="if(event.key==='Enter') submitForgot()">
           <div class="auth-msg" id="forgotMsg"></div>
-          <button class="auth-btn" onclick="submitForgot()">Enviar link de recuperación</button>
+          <button class="auth-btn" id="forgotBtn" onclick="submitForgot()">Enviar link de recuperación</button>
           <button class="auth-skip" onclick="toggleForgot(false)" style="margin-top:4px;">← Volver al login</button>
         </div>
         <button class="auth-skip" onclick="closeAuth()">Seguir explorando sin registrarme</button>
@@ -8635,16 +8635,24 @@
 
       // 1. Manejar errores de redirección (ej. link expirado)
       if (error) {
+        // Un link vencido que pasó por /auth/v1/verify vuelve con #error=access_denied&error_code=otp_expired
+        const errorCode = hashParams.get('error_code') || queryParams.get('error_code') || '';
         const isRecovery = window.location.hash.includes('recovery') || window.location.search.includes('recovery') ||
           window.location.hash.includes('reset') || window.location.search.includes('reset') ||
-          error.includes('expired') || error.includes('token');
+          error.includes('expired') || error.includes('token') || errorCode.includes('otp');
         if (isRecovery) {
           _isRecovering = true;
           history.replaceState(null, '', window.location.pathname);
-          showToast(`⚠️ Error: ${errorDesc || error || 'El link no es válido'}`);
+          showToast(errorCode.includes('otp') ? '⚠️ El link venció o ya no es el último. Pedí uno nuevo.'
+            : `⚠️ Error: ${errorDesc || error || 'El link no es válido'}`);
           setTimeout(() => {
             _isRecovering = false;
             openAuth(null, 'login');
+            toggleForgot(true);
+            const m = document.getElementById('forgotMsg');
+            m.style.color = 'var(--red)';
+            m.textContent = 'Ese link ya no sirve: vale 1 hora y, si pediste otro después, solo funciona el del ' +
+              'último mail. Pedí uno nuevo acá y abrí ese mail (si en Gmail aparecen agrupados, es el de más abajo).';
           }, 800);
           updateAuthUI();
           return;
@@ -8669,12 +8677,24 @@
 
         history.replaceState(null, '', window.location.pathname);
 
-        const failRecovery = (txt) => {
+        // Link vencido/reemplazado: en vez del login, se abre "Recuperar contraseña" con el motivo explicado
+        // y el email del último pedido ya cargado, para pedir uno nuevo de un toque.
+        const failRecovery = (txt, detail) => {
           showToast(txt);
           // _isRecovering sigue en true hasta abrir el login: así el "¡Hola de nuevo!" (a los 600 ms) no lo tapa
-          setTimeout(() => { _isRecovering = false; openAuth(null, 'login'); }, 800);
+          setTimeout(() => {
+            _isRecovering = false;
+            openAuth(null, 'login');
+            if (!detail) return;
+            toggleForgot(true);
+            const m = document.getElementById('forgotMsg');
+            m.style.color = 'var(--red)';
+            m.textContent = detail;
+          }, 800);
           updateAuthUI();
         };
+        const LINK_DEAD = 'Ese link ya no sirve: vale 1 hora y, si pediste otro después, solo funciona el del ' +
+          'último mail. Pedí uno nuevo acá y abrí ese mail (si en Gmail aparecen agrupados, es el de más abajo).';
 
         try {
           if (!token && tokenHash) {
@@ -8685,17 +8705,17 @@
             });
             const vData = await vRes.json().catch(() => ({}));
             if (!vRes.ok || !vData.access_token) {
-              return failRecovery('⚠️ El link expiró o ya se usó. Pedí uno nuevo con "¿Olvidaste tu contraseña?".');
+              return failRecovery('⚠️ El link venció o ya no es el último. Pedí uno nuevo.', LINK_DEAD);
             }
             token = vData.access_token;
           }
-          if (!token) return failRecovery('⚠️ El link de recuperación está incompleto. Pedí uno nuevo.');
+          if (!token) return failRecovery('⚠️ El link de recuperación está incompleto.', 'El link llegó cortado. Pedí uno nuevo acá y abrilo tocándolo directo desde el mail.');
 
           // Validar token con Supabase antes de mostrar el modal
           const uRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
             headers: { 'apikey': SUPABASE_ANON, 'Authorization': `Bearer ${token}` }
           });
-          if (!uRes.ok) return failRecovery('⚠️ El link expiró o no es válido. Pedí uno nuevo.');
+          if (!uRes.ok) return failRecovery('⚠️ El link venció o ya no es el último. Pedí uno nuevo.', LINK_DEAD);
           showResetPasswordModal(token);
         } catch (e) {
           if (token) showResetPasswordModal(token); // sin conexión para validar: que lo intente igual
@@ -9722,9 +9742,10 @@ _${text}_`;
         document.getElementById('authTitle').textContent = 'Recuperar contraseña';
         document.getElementById('authSub').textContent = 'Te enviaremos un link a tu email';
         // Pre-rellenar con el email ya ingresado
-        const em = document.getElementById('authEmail').value.trim();
+        const em = document.getElementById('authEmail').value.trim() || _forgotState().email || '';
         if (em) document.getElementById('forgotEmail').value = em;
         document.getElementById('forgotMsg').textContent = '';
+        _forgotCooldown(); // si hace menos de 60 s que pidió uno, el botón sigue esperando
         setTimeout(() => document.getElementById('forgotEmail').focus(), 100);
       } else {
         // Restaurar vista de login
@@ -9735,10 +9756,37 @@ _${text}_`;
       _forgotBusy = false;
     }
 
+    // Cada pedido de link ANULA los anteriores y el link vale 1 hora: los clientes pedían varios seguidos y
+    // abrían uno viejo ("One-time token not found", dic/2026). Por eso se avisa que sirve solo el último
+    // mail y el botón espera 60 s entre pedidos (también tras recargar: hitpaw_forgot en localStorage).
+    const FORGOT_WAIT_MS = 60 * 1000;
+    let _forgotTimer = null;
+    function _forgotState() {
+      try { return JSON.parse(localStorage.getItem('hitpaw_forgot')) || {}; } catch (e) { return {}; }
+    }
+    function _forgotCooldown(waitMs) {
+      const btn = document.getElementById('forgotBtn');
+      if (!btn) return;
+      let until = (_forgotState().at || 0) + FORGOT_WAIT_MS;
+      if (waitMs) until = Math.max(until, Date.now() + waitMs);
+      clearInterval(_forgotTimer);
+      const tick = () => {
+        const left = Math.ceil((until - Date.now()) / 1000);
+        if (left > 0) { btn.disabled = true; btn.textContent = `Podés pedir otro en ${left} s`; return; }
+        clearInterval(_forgotTimer);
+        btn.disabled = false; btn.textContent = 'Enviar link de recuperación';
+      };
+      tick();
+      if (until > Date.now()) _forgotTimer = setInterval(tick, 1000);
+    }
+
     async function submitForgot() {
       const email = document.getElementById('forgotEmail').value.trim();
       const msg = document.getElementById('forgotMsg');
       if (!email) { msg.textContent = 'Ingresá tu email'; msg.style.color = 'var(--red)'; return; }
+      const btn = document.getElementById('forgotBtn');
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
       msg.innerHTML = '<span class="forgot-spinner"></span> Enviando...'; msg.style.color = 'var(--muted)';
       try {
         // redirect_to va en la URL: GoTrue lo ignora en el body (ahí caía en el Referer, que por la
@@ -9749,17 +9797,29 @@ _${text}_`;
           headers: { 'apikey': SUPABASE_ANON, 'Content-Type': 'application/json' },
           body: JSON.stringify({ email })
         });
-        if (res.ok || res.status === 200) {
+        if (res.ok) {
+          try { localStorage.setItem('hitpaw_forgot', JSON.stringify({ email, at: Date.now() })); } catch (e) { }
           msg.style.color = 'var(--green)';
-          msg.textContent = '✅ Revisá tu email para el link de recuperación';
+          msg.textContent = `✅ Te mandamos el link a ${email}. Abrí solo el ÚLTIMO mail que te llegue: ` +
+            'cada pedido anula los anteriores y el link vale 1 hora. Si no lo ves, revisá Spam o Promociones.';
+          _forgotCooldown();
         } else {
-          const d = await res.json();
+          const d = await res.json().catch(() => ({}));
           msg.style.color = 'var(--red)';
-          msg.textContent = d.message || 'Error al enviar el email';
+          if (res.status === 429) {
+            // "For security purposes, you can only request this after 14 seconds."
+            const secs = parseInt(String(d.msg || d.message || '').match(/(\d+)\s*second/)?.[1] || '60', 10);
+            msg.textContent = 'Ya pediste un link hace instantes. Esperá a que llegue ese mail y usá ese.';
+            _forgotCooldown(secs * 1000);
+          } else {
+            msg.textContent = d.msg || d.message || 'Error al enviar el email';
+            _forgotCooldown();
+          }
         }
       } catch (e) {
         msg.style.color = 'var(--red)';
         msg.textContent = 'Error de conexión';
+        _forgotCooldown();
       }
     }
 
