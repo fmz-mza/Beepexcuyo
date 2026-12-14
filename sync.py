@@ -28,6 +28,10 @@ NETLIFY_SRC_URL = "https://beepawmayorista.netlify.app/ailen-l2.html"
 # SKUs sin reposición confirmados por el proveedor (no tienen tránsito ni preventa)
 SKUS_SIN_REPOSICION = {"11026", "11027", "11028", "11156"}
 
+# SKUs cuya foto en el driveMap del proveedor es de OTRO producto: se usa la de un SKU hermano.
+# (dic/2026: los comederos de acero 16-26 cm traían un comedero automático, piedras sanitarias, etc.)
+FOTO_DE_OTRO_SKU = {"12066": "12071", "12067": "12071", "12068": "12071", "12069": "12071"}
+
 def safe_int(val):
     if val is None or str(val).strip() == "":
         return 0
@@ -431,7 +435,7 @@ def run_sync():
                 estado_stock = "NOSTOCK"
 
         # Foto
-        foto_id = netlify_mapping.get(sku, "")
+        foto_id = netlify_mapping.get(FOTO_DE_OTRO_SKU.get(sku, sku), "")
         
         # 2. Verificar existencia y datos previos para evitar re-procesamiento innecesario
         existing = {}
